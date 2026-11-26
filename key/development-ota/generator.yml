@@ -1,0 +1,4 @@
+keys:
+  ota:
+    key: public-test.key.pem
+    certificate: public-test.cert.pem

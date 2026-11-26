@@ -230,6 +230,38 @@ class FilesystemTests(unittest.TestCase):
         self.assertEqual(self.run_boot_confirmation(second), (0, 'confirmed\n'))
         self.assertEqual(fs._file_digest(self.bundle / 'rootfs.tar.gz'), self.original_hash)
 
+    def test_variable_boot_guard_renames_only_the_default_and_keeps_validation(self):
+        overlay = self.root / 'variable-guard'
+        service = overlay / BOOT_CONFIRM
+        service.parent.mkdir(parents=True)
+        script = r'''#!/sbin/openrc-run
+start() {
+    machine=test-board
+    layout=test-layout
+    if [ -r /run/naos/board ] && [ "$(cat /run/naos/board)" = alternate ]; then
+        machine=alternate
+    fi
+    version=/run/naos/lower/usr/lib/naos/version.json
+    if ! grep -q "\"machine\"[[:space:]]*:[[:space:]]*\"$machine\"" "$version" ||
+       ! grep -q "\"layout_compatible\"[[:space:]]*:[[:space:]]*\"$layout\"" "$version"; then
+        return 1
+    fi
+    /usr/bin/rauc status mark-good booted
+}
+'''
+        service.write_text(script)
+        metadata = dict(machine='custom.rev+2')
+        output, _ = fs.prepare_rootfs(self.bundle, self.root / 'variable', overlays=[overlay], metadata=metadata)
+        with tarfile.open(output) as archive:
+            self.assertEqual(archive.extractfile(BOOT_CONFIRM).read().decode(),
+                             script.replace('machine=test-board', r"machine='custom\.rev+2'"))
+        self.assertEqual(self.run_boot_confirmation(output), (0, 'confirmed\n'))
+        self.assertEqual(self.run_boot_confirmation(output, {'machine':'customXrev+2'}), (1, ''))
+        self.assertEqual(self.run_boot_confirmation(output, {'layout_compatible':'other'}), (1, ''))
+        rebuilt, _ = fs.prepare_rootfs(self.bundle, self.root / 'variable-again',
+                                       source_archive=output, metadata=metadata)
+        self.assertEqual(output.read_bytes(), rebuilt.read_bytes())
+
     def test_unknown_boot_confirmation_requires_explicit_customization_when_renaming(self):
         original = LEGACY_BOOT_CONFIRM.replace(b'mixtile-core3588e-v2', b'test-board') \
             .replace(b'naos-test-board-nano-v1', b'test-layout')

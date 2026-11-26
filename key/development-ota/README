@@ -1,0 +1,10 @@
+Public OTA key for Core3588E development firmware
+
+The V1 and V2 development images published by GitHub Actions trust
+public-test.cert.pem. Anyone can use public-test.key.pem to sign updates
+for these images. Use a privately controlled signing key for production.
+
+To build a compatible OTA bundle, add the following option to the generator
+build command for your board:
+
+  --config key/development-ota/generator.yml --ota-only

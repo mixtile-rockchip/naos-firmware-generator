@@ -8,6 +8,9 @@
 !/key/**/
 !/key/**/README
 !/key/apk-repository/naos-apk.rsa.pub
+!/key/development-ota/public-test.cert.pem
+!/key/development-ota/public-test.key.pem
+!/key/development-ota/generator.yml
 *.egg-info/
 __pycache__/
 *.pyc

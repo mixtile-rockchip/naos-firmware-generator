@@ -1,0 +1,99 @@
+name: Release Core3588E development firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published development image version and GitHub release tag (e.g. 0.0.7)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+concurrency:
+  group: core3588e-firmware-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Core3588E ${{ matrix.revision }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        revision: [v1, v2]
+    steps:
+      - name: Validate image version
+        run: '[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare the generator environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y apparmor python3-yaml python3-pycryptodome qemu-user-static squashfs-tools
+          sudo systemctl restart systemd-binfmt
+          if ! unshare --user --map-root-user --mount --ipc --propagation private true; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile naos-firmware-unshare /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+
+      - name: Generate the factory image
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          flags=()
+          image="naos-mixtile-core3588e-v2-development-${VERSION}.img"
+          if [[ "$REVISION" == v1 ]]; then
+            flags+=(--dtb board/rk3588-mixtile-core3588e.dtb)
+            image="rk3588-mixtile-core3588e.img"
+          fi
+          /usr/bin/python3 naos-image-generator.py build \
+            --config key/development-ota/generator.yml \
+            --image mixtile-core3588e-v2-alpine-dev --image-version "$VERSION" \
+            --no-ota "${flags[@]}" --output "$RUNNER_TEMP/firmware"
+          unsquashfs -cat "$RUNNER_TEMP/firmware/system.squashfs" etc/rauc/keyring.pem \
+            | cmp key/development-ota/public-test.cert.pem -
+          mkdir -p dist
+          xz -T2 -3 -c "$RUNNER_TEMP/firmware/$image" > "dist/naos-mixtile-core3588e-${REVISION}-development-${VERSION}.img.xz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: firmware-${{ matrix.revision }}
+          path: dist/*.img.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: firmware-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish both images
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          images=(naos-mixtile-core3588e-{v1,v2}-development-"$VERSION".img.xz)
+          xz -t "${images[@]}"
+          sha256sum "${images[@]}" > SHA256SUMS
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "NAOS Core3588E development firmware $VERSION" \
+            --notes "Factory images for Mixtile Core3588E V1 (HDMI) and V2. These development images accept OTA updates signed with the [public development key](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/key/development-ota)." \
+            "${images[@]}" SHA256SUMS

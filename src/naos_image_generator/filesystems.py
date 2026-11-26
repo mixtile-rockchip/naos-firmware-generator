@@ -42,6 +42,10 @@ _BOOT_MACHINE_CHECK = re.compile(
     + rb"[ \t]+/run/naos/lower/usr/lib/naos/version\.json[ \t]+\|\|[ \t]*(?:\\)?[ \t]*$)",
     re.MULTILINE)
 _FINGERPRINT = "usr/lib/naos/system-key.sha256"
+_BOOT_MACHINE_DEFAULT = re.compile(
+    rb"^[ \t]*machine=(?P<value>'[A-Za-z0-9.\\+_-]+'|[A-Za-z0-9.+_-]+)\n"
+    rb"(?=[ \t]*layout=[A-Za-z0-9.+_-]+[ \t]*$)", re.MULTILINE)
+_BOOT_MACHINE_VARIABLE_CHECK = rb'! grep -q "\"machine\"[[:space:]]*:[[:space:]]*\"$machine\"" "$version" ||'
 _METADATA = frozenset(("etc/alpine-release", "etc/os-release", "usr/lib/os-release", _VERSION))
 _MODULE = re.compile(r"\.ko(?:\.(?:xz|gz|zst))?$")
 _CHUNK = 1024 * 1024
@@ -582,17 +586,24 @@ def _sync_boot_confirmation(entries, archive, machine, previous_machine):
     with _entry_data(entry, archive) as stream:
         script = stream.read()
     matches = list(_BOOT_MACHINE_CHECK.finditer(script))
-    if len(matches) != 1 or not re.fullmatch(rb'[A-Za-z0-9][A-Za-z0-9._+-]*',
+    # The guard uses grep BRE. Quote escaped dots in shell variable assignments too.
+    expected = machine.replace('.', r'\.').encode('ascii')
+    defaults = list(_BOOT_MACHINE_DEFAULT.finditer(script))
+    if len(matches) == 1 and re.fullmatch(rb'[A-Za-z0-9][A-Za-z0-9._+-]*',
                                           matches[0].group(2).replace(rb'\.', b'.')):
+        start, end = matches[0].span(2)
+    elif (not matches and len(defaults) == 1 and script.count(_BOOT_MACHINE_VARIABLE_CHECK) == 1
+          and defaults[0].group('value').strip(b"'").replace(rb'\.', b'.').decode('ascii') == previous_machine):
+        if machine == previous_machine:
+            return
+        start, end = defaults[0].span('value')
+        expected = b"'" + expected + b"'"
+    else:
         _require(machine == previous_machine,
                  'Cannot synchronize the custom boot-confirmation machine check; '
                  'update etc/init.d/naos-boot-confirm for the selected board')
         return
-    # The existing guard uses grep BRE: dots need escaping, while an unescaped
-    # plus is already literal. Never interpolate a board name as shell code.
-    expected = machine.replace('.', r'\.').encode('ascii')
-    match = matches[0]
-    updated = script[:match.start(2)] + expected + script[match.end(2):]
+    updated = script[:start] + expected + script[end:]
     if updated != script:
         info = copy.copy(entry.info)
         info.size = len(updated)
