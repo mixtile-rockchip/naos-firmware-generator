@@ -179,6 +179,7 @@ class CliTests(unittest.TestCase):
         options = build.call_args.args[1]
         self.assertFalse(any(options[k] for k in ('ota', 'sbom', 'burn_key_hash')))
         self.assertIsNone(options['ota_signing'])
+        self.assertEqual(options['ota_certificate'], self.config_dir / 'keys/ota.crt')
         self.assertEqual(build.call_args.args[3], self.root / 'yaml-output')
         self.assertEqual(build.call_args.kwargs, {'force': False})
 

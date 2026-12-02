@@ -61,12 +61,12 @@ def start(arguments, key_directory=None):
     print('NAOS Image Generator\nPress Enter for the displayed default, or q to cancel.', file=sys.stderr)
     directory = Path(key_directory) if key_directory is not None else Path('key').resolve()
     print(f'\nBefore continuing, confirm the required key files are prepared under: {directory}', file=sys.stderr)
-    print('  Development: ota/signing.key.pem and ota/signing.cert.pem', file=sys.stderr)
-    print('  Standard production setup: the OTA files above, plus:', file=sys.stderr)
+    print('  OTA trust certificate for the image: ota/signing.cert.pem', file=sys.stderr)
+    print('  To generate OTA bundles, also provide the matching ota/signing.key.pem.', file=sys.stderr)
+    print('  Additional files for a standard production image:', file=sys.stderr)
     print('    secure-boot/dev.key, dev.crt and dev.pubkey', file=sys.stderr)
     print('    system-encryption/system.key', file=sys.stderr)
     print('    ssh-ca/ssh_ca_key.pub (public CA key only)', file=sys.stderr)
-    print('The OTA private key signs update bundles; its certificate is trusted by the image.', file=sys.stderr)
     print('See README in each key directory for key-generation instructions.', file=sys.stderr)
     print(f'\nOptional system configuration replacements: {directory.parent / "files"}', file=sys.stderr)
     print('  Create directories and files using the same paths as on the device.', file=sys.stderr)
@@ -127,12 +127,12 @@ def configure(args, package):
         print('SBOM: disabled for this image.', file=sys.stderr)
 
 
-def choose_device_tree(args, directory, default_name):
+def choose_device_tree(args, directory, machine):
     """Offer optional board DTBs before downloading the selected image."""
     from .boards import discover
-    choices = discover(directory)
+    choices = discover(directory, machine)
     if choices:
-        args.dtb = select('Device tree', [(f'Automatic (BSP APK or {default_name})',None)] +
+        args.dtb = select('Device tree', [(f'Automatic (BSP APK or {machine})',None)] +
                           [(candidate.stem,candidate) for candidate in choices])
 
 

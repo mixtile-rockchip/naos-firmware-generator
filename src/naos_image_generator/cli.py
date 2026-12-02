@@ -16,7 +16,7 @@ from . import interactive as wizard
 from .common import BuildError, require
 from .config import load, path
 from .inputs import Bundle
-from .pipeline import build, prepare_tools, settings
+from .pipeline import build, prepare_tools, settings, signing_files
 from .repository import DEFAULT_REPOSITORY, Repository
 from .tools import import_toolset
 from .startup import check_environment
@@ -206,22 +206,19 @@ def _remote_defaults(config):
         result.setdefault('overlays', [str(root / 'files')])
     keys = result.setdefault('keys', {})
     require(isinstance(keys,dict), 'Unknown key configuration')
-    for name, directory, private, certificate in (
-            ('secure_boot', 'secure-boot', 'dev.key', 'dev.crt'),
-            ('ota', 'ota', 'signing.key.pem', 'signing.cert.pem')):
-        key = root / 'key' / directory / private
-        cert = root / 'key' / directory / certificate
-        if key.is_file() and cert.is_file() and name not in keys:
-            keys[name] = dict(key=str(key), certificate=str(cert))
-            public = root / 'key' / directory / 'dev.pubkey'
-            if name == 'secure_boot' and public.is_file():
-                keys[name]['public_key'] = str(public)
+    secure = root / 'key/secure-boot'
+    if 'secure_boot' not in keys and (secure/'dev.key').is_file() and (secure/'dev.crt').is_file():
+        keys['secure_boot'] = dict(key=str(secure/'dev.key'), certificate=str(secure/'dev.crt'))
+        if (secure/'dev.pubkey').is_file():
+            keys['secure_boot']['public_key'] = str(secure/'dev.pubkey')
+    if 'ota' not in keys:
+        ota_dir = root / 'key/ota'
+        cert = ota_dir/'signing.cert.pem'
+        keys['ota'] = dict(key=str(ota_dir/'signing.key.pem'), certificate=str(cert))
+        result.setdefault('ota_certificate', str(cert) if cert.is_file() else None)
     system = root / 'key/system-encryption/system.key'
     if system.is_file():
         keys.setdefault('system', str(system))
-    ota = keys.get('ota')
-    if isinstance(ota, dict) and ota.get('certificate'):
-        result.setdefault('ota_certificate', ota['certificate'])
     ssh_ca = root / 'key/ssh-ca/ssh_ca_key.pub'
     if ssh_ca.is_file():
         result.setdefault('ssh_ca', str(ssh_ca))
@@ -253,6 +250,9 @@ def main(argv=None):
             config['apks_dir'] = str(local_apks)
         output = None
         if interactive:
+            config = _remote_defaults(config)
+            if args.ota:
+                signing_files(config['keys']['ota'],base,'OTA')
             repository = _repository(args,config,base)
             print('Loading available images...', file=sys.stderr, flush=True)
             package = wizard.choose_package(repository.list_packages(),profile=args.interactive_profile)
@@ -270,8 +270,8 @@ def main(argv=None):
             source = repository.acquire(package)
         else:
             source, package = _source(args,config,base)
-        if package is not None or interactive:
-            config = _remote_defaults(config)
+            if package is not None:
+                config = _remote_defaults(config)
         bundle = Bundle(source)
         if package is None:
             prepare_toolset(args,config,base)

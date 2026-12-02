@@ -217,6 +217,39 @@ class InteractiveCliTests(unittest.TestCase):
                 self.assertTrue(json.loads(result.output)['ota'])
                 self.assertEqual(options['sbom'], profile == 'production')
 
+    def test_updates_report_missing_ota_files_before_download(self):
+        certificate = self.root/'key/ota/signing.cert.pem'
+        key = self.root/'key/ota/signing.key.pem'
+        for missing in ((certificate,), (key,), (certificate, key)):
+            with self.subTest(missing=missing):
+                for path in (certificate, key):
+                    if path in missing:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_text('public test fixture\n')
+                result = self.run_wizard(['', '3', '', '', ''])
+                self.assertEqual(result.status, 1, result.error)
+                diagnostic = result.error.partition('naos-image-generator: ')[2]
+                for path in (certificate, key):
+                    self.assertEqual(str(path.relative_to(self.root)) in diagnostic, path in missing, diagnostic)
+                result.repository.acquire.assert_not_called()
+                result.build.assert_not_called()
+
+    def test_development_image_builds_without_ota_signing_files(self):
+        for name in ('signing.cert.pem', 'signing.key.pem'):
+            (self.root/'key/ota'/name).unlink()
+        result = self.run_wizard([''] * 6)
+        self.assertEqual(result.status, 0, result.error)
+        self.assertFalse(result.build.call_args.args[1]['ota'])
+
+    def test_development_image_includes_ota_trust_certificate_without_private_key(self):
+        (self.root/'key/ota/signing.key.pem').unlink()
+        result = self.run_wizard([''] * 6)
+        self.assertEqual(result.status, 0, result.error)
+        options = result.build.call_args.args[1]
+        self.assertEqual(options['ota_certificate'], self.root/'key/ota/signing.cert.pem')
+        self.assertIsNone(options['ota_signing'])
+
     def test_check_action_uses_selected_image_and_never_builds(self):
         checked = self.run_wizard(['', '4', '', ''])
         self.assertEqual(checked.status, 0, checked.error)

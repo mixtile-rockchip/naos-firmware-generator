@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Select carrier-board DTBs while retaining the compiled bootloader filenames."""
 import hashlib
+import logging
 from pathlib import Path, PurePosixPath
 import struct
 import tarfile
@@ -13,6 +14,13 @@ from .inputs import label
 _BLOCK = 512
 _MAX_DTB = 8 * 1024 * 1024
 _MAX_RESOURCE = 256 * 1024 * 1024
+# The repository index identifies the base machine before its DTB is downloaded.
+_MACHINE_SOC = {'mixtile-edge2': 'rk3568', 'mixtile-core3588e-v2': 'rk3588'}
+
+
+def _supports_soc(nodes, soc):
+    compatibles = nodes.get('/', {}).get('compatible', b'').split(b'\0')
+    return ('rockchip,' + soc).encode('ascii') in compatibles
 
 
 def from_installed_apks(archive_path, records, work):
@@ -49,17 +57,28 @@ def from_installed_apks(archive_path, records, work):
         return destination
 
 
-def discover(directory):
-    """Return direct DTB files; an absent/empty board directory adds no menu."""
+def discover(directory, machine=None):
+    """List DTBs matching the SoC of a known base machine before downloading it."""
     directory = Path(directory)
     if not directory.exists():
         return ()
     require(directory.is_dir() and not directory.is_symlink(), 'Board directory must be an ordinary directory')
-    result = tuple(sorted(directory.glob('*.dtb')))
-    for filename in result:
+    soc = _MACHINE_SOC.get(machine)
+    result = []
+    for filename in sorted(directory.glob('*.dtb')):
         require(filename.is_file() and not filename.is_symlink(), 'Board DTB must be an ordinary file: '+filename.name)
         label(filename.stem, 'board device-tree name')
-    return tuple(filename.resolve() for filename in result)
+        if soc:
+            try:
+                require(40 <= filename.stat().st_size <= _MAX_DTB, 'Invalid board DTB size')
+                nodes, _, _ = read_fdt(filename)
+            except (BuildError, OSError, UnicodeError, struct.error) as error:
+                logging.getLogger(__name__).warning('Skipping %s: %s', filename.name, error)
+                continue
+            if not _supports_soc(nodes, soc):
+                continue
+        result.append(filename.resolve())
+    return tuple(result)
 
 
 def describe(filename):
@@ -171,12 +190,9 @@ def prepare(bundle_root, machine, selected_dtb, work):
     selected_nodes, content, _ = read_fdt(selected)
     require(len(content) == info['size'] and hashlib.sha256(content).hexdigest() == info['sha256'],
             'Board DTB changed during image generation')
-    original_compatible = nodes.get('/',{}).get('compatible',b'').split(b'\0')
-    selected_compatible = selected_nodes.get('/',{}).get('compatible',b'').split(b'\0')
-    for chip in ('rk3568', 'rk3588'):
-        compatible = ('rockchip,' + chip).encode()
-        if compatible in original_compatible:
-            require(compatible in selected_compatible,
+    for chip in set(_MACHINE_SOC.values()):
+        if _supports_soc(nodes, chip):
+            require(_supports_soc(selected_nodes, chip),
                     'Board DTB must remain compatible with the ' + chip.upper() + ' core module')
     directory = work/'board'
     require(not directory.resolve().is_relative_to(root.resolve()), 'Board work directory must be outside exported inputs')

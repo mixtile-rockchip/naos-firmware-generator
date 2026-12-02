@@ -14,7 +14,7 @@ Install the Python dependencies:
 sudo apt-get install python3 python3-yaml python3-pycryptodome
 ```
 
-Prepare your keys: development images need the signing private key and certificate in `key/ota/`. Production images also need secure boot keys, a system encryption key and an SSH CA public key. See “Keys and certificates” below for the file list, and the README in each key directory for generation instructions.
+To generate OTA bundles, place your signing certificate and matching private key in `key/ota/`. Production images also need secure boot keys, a system encryption key and an SSH CA public key. See “Keys and certificates” below for the file list.
 
 Run from the generator directory as a regular user:
 
@@ -81,7 +81,7 @@ Prepare the files required for your image:
 | Production system encryption | `key/system-encryption/system.key` | [System encryption README](key/system-encryption/README) |
 | Production SSH certificate login | `key/ssh-ca/ssh_ca_key.pub` | [SSH CA README](key/ssh-ca/README) |
 
-Generating OTA bundles requires the signing private key and certificate. To change them, replace both files in `key/ota/`. The certificate is installed in the generated system to verify updates.
+To use a new OTA certificate, place it and its matching private key in `key/ota/`. Choose menu option 2 to generate the full image and both the system and bootloader updates. The image trusts the new certificate and the private key signs both bundles. When building only a development image, you can supply just `signing.cert.pem` so the device can verify future updates.
 
 `system.key` must contain 64 lowercase hexadecimal characters with no trailing newline. Keep only the public key in the SSH CA directory; store the private key separately.
 
@@ -198,7 +198,7 @@ The automatic option uses the DTB installed by a local BSP APK at `/usr/share/na
 
 The `machine` field in `/usr/lib/naos/version.json` is also set to `vision1`, so Core reports that name as `system_machine` to the update server. An automatically selected BSP uses its package name for the board identity and generated files.
 
-This step is hidden when `board/` contains no DTBs. Custom DTBs must support the same core board and the kernel in the selected image version.
+For Edge 2 and Core3588E V2, the menu checks the DTB's root `compatible` property against the selected board's SoC. If no local DTB matches, the wizard skips this step and uses automatic selection. A custom DTB must also support the core board and kernel in the selected image.
 
 ### Adjust A/B partition sizes
 

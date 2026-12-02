@@ -14,7 +14,7 @@
 sudo apt-get install python3 python3-yaml python3-pycryptodome
 ```
 
-准备密钥：开发版先准备 `key/ota/` 中的签名私钥和证书；量产版还需准备安全启动、系统加密和 SSH CA 公钥。文件清单见下文“密钥与证书”，生成方法见对应密钥目录的 README。
+如需生成 OTA 升级包，请在 `key/ota/` 放入签名证书和配套私钥。量产版还需准备安全启动密钥、系统加密密钥和 SSH CA 公钥。文件清单见下文“密钥与证书”。
 
 在生成器目录中，以普通用户运行：
 
@@ -81,7 +81,7 @@ OTA 升级包默认不生成，需要在菜单中选择包含升级包的选项�
 | 量产版系统加密 | `key/system-encryption/system.key` | [系统加密 README](key/system-encryption/README) |
 | 量产版 SSH 证书登录 | `key/ssh-ca/ssh_ca_key.pub` | [SSH CA README](key/ssh-ca/README) |
 
-生成 OTA 包需要签名私钥和证书。更换时，将 `key/ota/` 中的两份文件一起替换；证书会写入生成的系统，作为升级包验签证书。
+使用新证书时，将配套的两份文件放入 `key/ota/`，选择菜单第 2 项即可同时生成完整固件、系统升级包和 Bootloader 升级包。新固件信任这张证书，两个升级包都由配套私钥签名。如果只生成开发固件，可单独放入 `signing.cert.pem`，供设备日后验签。
 
 `system.key` 必须为 64 个小写十六进制字符，末尾不带换行。SSH CA 目录只放公钥，私钥单独保管。
 
@@ -198,7 +198,7 @@ Device tree:
 
 镜像内 `/usr/lib/naos/version.json` 的 `machine` 也会写为 `vision1`，Core 向更新平台上报的 `system_machine` 随之使用这个名字。自动选择 BSP 时，板型标识和生成文件的名称使用该 BSP 的包名。
 
-`board/` 没有 DTB 时，不显示这一步。自定义 DTB 应适用于同一核心板及所选版本的内核。
+选择 Edge 2 或 Core3588E V2 时，菜单根据 DTB 根节点的 `compatible` 属性筛选同一 SoC 的设备树。没有匹配项时，向导直接使用自动选择。自定义 DTB 也应适用于所选核心板及镜像版本的内核。
 
 ### 调整 A/B 分区容量
 

@@ -15,11 +15,39 @@ class BoardWizardTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def dtb(self, name='vision1'):
+    def dtb(self, name='vision1', soc=None):
         filename = self.fixture.root/'board'/(name+'.dtb')
         filename.parent.mkdir(exist_ok=True)
-        filename.write_bytes(bootloader_tests.fdt({'model':name.encode()+b'\0'}))
+        root = {'model': name.encode() + b'\0'}
+        if soc:
+            root['compatible'] = f'mixtile,{name}\0rockchip,{soc}\0'.encode()
+        filename.write_bytes(bootloader_tests.fdt(root))
         return filename
+
+    def test_device_tree_menu_filters_by_root_compatible(self):
+        self.dtb('edge-carrier', 'rk3568')
+        self.dtb('vision1', 'rk3588')
+        for machine, offered, excluded in (
+                ('mixtile-edge2', 'edge-carrier', 'vision1'),
+                ('mixtile-core3588e-v2', 'vision1', 'edge-carrier')):
+            with self.subTest(machine=machine):
+                package = self.fixture.package(machine=machine)
+                result = self.fixture.run_wizard(['', '3', '', 'q'], packages=[package])
+                self.assertEqual(result.status, 0, result.error)
+                self.assertIn(f'  1. Automatic (BSP APK or {machine})\n', result.error)
+                self.assertIn(f'  2. {offered}\n', result.error)
+                self.assertNotIn(excluded, result.error)
+                result.repository.acquire.assert_not_called()
+
+    def test_cross_soc_file_alone_adds_no_device_tree_prompt(self):
+        self.dtb('rk3588-mixtile-core3588e', 'rk3588')
+        package = self.fixture.package(machine='mixtile-edge2')
+        result = self.fixture.run_wizard(['', '3', '', 'q'], packages=[package])
+        self.assertEqual(result.status, 0, result.error)
+        self.assertNotIn('\nDevice tree:', result.error)
+        self.assertNotIn('rk3588-mixtile-core3588e', result.error)
+        self.assertIn('Output directory', result.error)
+        result.repository.acquire.assert_not_called()
 
     def test_absent_or_empty_board_directory_adds_no_prompt(self):
         for exists in (False,True):

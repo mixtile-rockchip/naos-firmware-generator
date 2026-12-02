@@ -20,15 +20,25 @@ LOG = logging.getLogger(__name__)
 
 def _file(value,base,description,private=False):
     result = path(value,base)
-    require(result.is_file(), 'Missing ' + description)
+    require(result.is_file(), f'Missing {description}: {result}')
     return result
 
 
-def _signing(value,base,description):
+def signing_files(value,base,description):
+    if value is None:
+        value = {}
     require(isinstance(value,dict) and not (set(value)-{'key','certificate','public_key'}), 'Invalid ' + description + ' configuration')
-    require('key' in value and 'certificate' in value, description + ' requires key and certificate paths')
-    result = {'key':_file(value['key'],base,description+' private key',True),
-              'certificate':_file(value['certificate'],base,description+' certificate')}
+    result = {}
+    missing = []
+    for field, label in (('certificate','certificate'), ('key','private key')):
+        if not value.get(field):
+            missing.append(f'Missing {description} {label} (no path configured)')
+            continue
+        filename = path(value[field], base)
+        if not filename.is_file():
+            missing.append(f'Missing {description} {label}: {filename}')
+        result[field] = filename
+    require(not missing, '\n'.join(missing))
     if value.get('public_key'):
         result['public_key'] = _file(value['public_key'],base,description+' public key')
     return result
@@ -87,13 +97,15 @@ def settings(bundle,config,base,overrides=None):
     keys = config.get('keys',{})
     require(isinstance(keys,dict) and not(set(keys)-{'secure_boot','system','ota','os_fit'}),'Unknown key configuration')
     require(not (options['secure_boot'] and 'os_fit' in keys), 'Secure boot already signs the OS FIT with its chain key')
-    options['os_fit_signing'] = _signing(keys['os_fit'],base,'OS FIT') if 'os_fit' in keys else None
-    options['signing'] = _signing(keys.get('secure_boot'),base,'Secure boot') if options['secure_boot'] else None
-    options['ota_signing'] = _signing(keys.get('ota'),base,'OTA') if options['ota'] else None
+    options['os_fit_signing'] = signing_files(keys['os_fit'],base,'OS FIT') if 'os_fit' in keys else None
+    options['signing'] = signing_files(keys.get('secure_boot'),base,'Secure boot') if options['secure_boot'] else None
+    ota_keys = keys.get('ota')
+    options['ota_signing'] = signing_files(ota_keys,base,'OTA') if options['ota'] else None
     options['system_key_file'] = _file(keys.get('system'),base,'System encryption key',True) if options['system_encryption'] else None
-    options['ota_certificate'] = _file(config['ota_certificate'],base,'OTA trust certificate') if config.get('ota_certificate') else None
-    if options['ota_signing'] and options['ota_certificate'] is None:
-        options['ota_certificate'] = options['ota_signing']['certificate']
+    trust = config.get('ota_certificate', ota_keys.get('certificate') if isinstance(ota_keys,dict) else None)
+    if not trust and options['ota_signing']:
+        trust = options['ota_signing']['certificate']
+    options['ota_certificate'] = _file(trust,base,'OTA trust certificate') if trust else None
     options['ssh_ca'] = _file(config['ssh_ca'],base,'SSH CA public key') if config.get('ssh_ca') else None
     return options
 
