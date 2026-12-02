@@ -87,6 +87,8 @@ Generating OTA bundles requires the signing private key and certificate. To chan
 
 Replace development keys with your own before releasing firmware. Updates for existing devices must use matching OTA, secure boot and system encryption keys. Devices with a programmed public-key hash must continue to use the matching secure boot key.
 
+For a development system update that must boot with an existing FIT verification key, set `keys.os_fit.key` and `keys.os_fit.certificate` in the generator YAML to the matching signing key and certificate.
+
 ### Add or replace system configuration
 
 Create files under `files/` using their intended paths on the device. For example:
@@ -100,6 +102,8 @@ files/
 ```
 
 During generation, `files/etc/motd` replaces the `/etc/motd` welcome message, and `files/etc/naos-core/device.ini` replaces `/etc/naos-core/device.ini`. Existing files are overwritten; missing files are added.
+
+When the Core configuration omits `[platform] soc`, the generator preserves the SoC from the base image.
 
 `files/` is applied after application APK installation, so it can also replace configuration supplied by those packages. Set executable permissions on scripts beforehand.
 
@@ -186,13 +190,13 @@ A device tree selection menu appears, with the `.dtb` suffix omitted from the na
 
 ```text
 Device tree:
-  1. mixtile-core3588e-v2
+  1. Automatic (BSP APK or mixtile-core3588e-v2)
   2. vision1
 ```
 
-The first option uses the device tree supplied with the image. Selecting `vision1` produces `vision1.img`; the output directory, update bundle filenames and SBOM filenames also use `vision1`.
+The automatic option uses the DTB installed by a local BSP APK at `/usr/share/naos-bsp/<package>/<package>.dtb`. It falls back to the base image when no BSP provides a DTB. A selection from `board/` or an explicit `--dtb` takes precedence. Selecting `vision1` produces `vision1.img`; the output directory, update bundle filenames and SBOM filenames also use `vision1`.
 
-The `machine` field in `/usr/lib/naos/version.json` is also set to `vision1`, so Core reports that name as `system_machine` to the update server. Selecting the default device tree keeps the base board name.
+The `machine` field in `/usr/lib/naos/version.json` is also set to `vision1`, so Core reports that name as `system_machine` to the update server. An automatically selected BSP uses its package name for the board identity and generated files.
 
 This step is hidden when `board/` contains no DTBs. Custom DTBs must support the same core board and the kernel in the selected image version.
 
@@ -246,7 +250,7 @@ The system reboots automatically after a successful update.
 
 ### OTP/eFuse public-key hash programming
 
-The final production image prompt asks whether to enable OTP/eFuse public-key hash programming. The default is `n`. Keep it disabled for development and testing.
+On RK3588, the final production image prompt offers OTP/eFuse public-key hash programming. The default is `n`. Edge 2 uses a signed boot chain and skips this prompt.
 
 After selecting `y`, choose one of these options:
 
@@ -291,6 +295,18 @@ Generate full development firmware:
 
 ```bash
 ./naos-image-generator.py build --image mixtile-core3588e-v2-alpine-dev --image-version 0.0.3
+```
+
+To build Edge 2 (RK3568) development firmware from a local Yocto image-input APK, pass the APK and the public key that signed it.
+
+```bash
+./naos-image-generator.py build ./mixtile-edge2-alpine-dev-0.0.0-r0.apk --apk-key ./naos-apk.rsa.pub --config key/development-ota/generator.yml
+```
+
+For an Edge 2 production image, prepare the production keys and select the `prod` APK. Add `--ota` to generate the system and bootloader update bundles alongside the firmware.
+
+```bash
+./naos-image-generator.py build ./mixtile-edge2-alpine-prod-0.0.0-r0.apk --apk-key ./naos-apk.rsa.pub --ota
 ```
 
 Generate full production firmware and both update bundles:

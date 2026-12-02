@@ -329,6 +329,13 @@ class InteractiveCliTests(unittest.TestCase):
                 result.build.assert_not_called()
                 self.assertNotIn('Downloading Alpine', result.error)
 
+    def test_edge2_production_skips_the_provisioning_question(self):
+        args = SimpleNamespace(command='build')
+        with patch.object(interactive, 'yes') as prompt:
+            interactive.configure_efuse(args, self.package('production', machine='mixtile-edge2'))
+        prompt.assert_not_called()
+        self.assertFalse(args.burn_key_hash or args.efuse_loader)
+
     def test_development_and_requirement_checks_never_offer_efuse(self):
         for profile, replies in (('development', ['']*6),
                                  ('development', ['', '4', '', '']),

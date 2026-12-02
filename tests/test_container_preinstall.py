@@ -97,6 +97,27 @@ class ContainerPreinstallTests(unittest.TestCase):
         output, _ = self.prepare(local_apks=records)
         self.assertEqual(self.read_config(output)[0], DEFAULT)
 
+    def test_shipped_overlay_inherits_the_soc_from_each_base_image(self):
+        overlay = Path(__file__).resolve().parents[1] / 'files'
+        for soc in ('rk3568', 'rk3588'):
+            with self.subTest(soc=soc):
+                configured = (f'[platform]\nsoc={soc}\n\n').encode() + DEFAULT
+                self.write_archive(self.bundle / 'rootfs.tar.gz', [], configuration=configured)
+                output, _ = fs.prepare_rootfs(self.bundle, self.root / soc, overlays=[overlay])
+                result = configparser.ConfigParser()
+                result.read_string(self.read_config(output)[0].decode())
+                self.assertEqual(result['platform']['soc'], soc)
+                self.assertEqual(result['http']['listen'], '127.0.0.1:8890')
+
+    def test_explicit_overlay_soc_is_retained(self):
+        self.write_archive(self.bundle / 'rootfs.tar.gz', [], configuration=b'[platform]\nsoc=rk3568\n')
+        overlay = self.root / 'overlay'
+        override = overlay / CONFIG
+        override.parent.mkdir(parents=True)
+        override.write_bytes(b'[platform]\nsoc=custom\n')
+        output, _ = fs.prepare_rootfs(self.bundle, self.root / 'work', overlays=[overlay])
+        self.assertEqual(self.read_config(output)[0], override.read_bytes())
+
     def test_missing_or_different_import_identity_does_not_trigger_configuration(self):
         self.write_archive(self.source, ['business'])
         for index, records in enumerate(([], [self.record('business', '2.0-r0')],

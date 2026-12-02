@@ -39,7 +39,7 @@ class BoardWizardTests(unittest.TestCase):
         result = self.fixture.run_wizard(['','','','','2','',''])
         self.assertEqual(result.status,0,result.error)
         self.assertIn('Device tree:',result.error)
-        self.assertIn('  1. fixture-board\n',result.error)
+        self.assertIn('  1. Automatic (BSP APK or fixture-board)\n',result.error)
         self.assertIn('  2. vision1\n',result.error)
         self.assertIn('  Device tree: vision1\n',result.error)
         self.assertIn('  Board: vision1\n',result.error)

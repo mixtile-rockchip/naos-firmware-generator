@@ -142,7 +142,7 @@ class PipelineTests(unittest.TestCase):
                 captures['boot_confirm'] = archive.extractfile(BOOT_CONFIRM).read()
             destination.write_bytes(b'hsqs' + bytes(92))
 
-        def firmware(bundle_root, work, output, *args):
+        def firmware(bundle_root, work, output, *args, soc=None):
             captures['os_inputs'] = args[3]
             for name in ('boot.img', 'uboot.img', 'idblock.bin'):
                 (output / name).write_bytes(b'fixture ' + name.encode())

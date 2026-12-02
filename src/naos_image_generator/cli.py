@@ -32,7 +32,7 @@ def parser():
     for name, description in (('check', 'Validate input, configuration, keys and host tools'),
                               ('build', 'Create factory firmware and optional OTA bundles')):
         command = commands.add_parser(name, help=description)
-        command.add_argument('input', nargs='?', type=Path, help='Export directory (overrides YAML input)')
+        command.add_argument('input', nargs='?', type=Path, help='Export directory or signed image-input APK (overrides YAML input)')
         command.add_argument('-c', '--config', type=Path, help='YAML configuration; relative paths use its directory')
         command.add_argument('--image', help='APK image package, such as mixtile-core3588e-v2-alpine-dev')
         command.add_argument('--image-version', help='Image package version, such as 1.0.0')
@@ -175,11 +175,17 @@ def _repository(args, config, base):
 def _source(args, config, base):
     image = args.image if args.image is not None else config.get('image')
     require(not (args.input is not None and args.image is not None),
-            'Use either an export directory or --image')
-    if args.input is not None:
-        return args.input.resolve(), None
-    if image is None and config.get('input'):
-        return path(config['input'], base), None
+            'Use either a local input or --image')
+    local = args.input.resolve() if args.input is not None else None
+    if local is None and image is None and config.get('input'):
+        local = path(config['input'], base)
+    if local is not None:
+        if local.suffix == '.apk' and not local.is_dir():
+            source, package = _repository(args,config,base).acquire_local(local)
+            require(args.image_version in (None, package.version, package.apk_version),
+                    'Local image APK does not match --image-version')
+            return source, package
+        return local, None
     require(image is not None or sys.stdin.isatty(),
             'Specify --image for non-interactive use, or provide a local export directory')
     repository = _repository(args,config,base)

@@ -89,25 +89,27 @@ class BootloaderTests(unittest.TestCase):
         with self.assertRaises(BuildError):
             bootloader._clean_dtb(path)
 
-    def test_vendor_signer_settings_are_private_and_rk3588_only(self):
+    def test_vendor_signer_settings_are_private_to_the_compiled_chip(self):
         source = self.root / 'source-signer'
         source.write_bytes(b'trusted executable fixture')
         source.chmod(0o755)
-        work = self.root / 'work'
-        work.mkdir()
-        result = bootloader._private_signer({'rk_sign_tool':source,'boot_merger':source}, work)
-        executable = result['rk_sign_tool']
-        self.assertEqual(executable.read_bytes(), source.read_bytes())
-        self.assertEqual((executable.parent/'boot_merger').read_bytes(), source.read_bytes())
-        self.assertNotEqual(executable, source)
-        self.assertEqual(executable.parent.stat().st_mode & 0o777, 0o700)
-        setting = executable.parent / 'setting.ini'
-        self.assertEqual(setting.stat().st_mode & 0o777, 0o600)
-        parser = bootloader.configparser.ConfigParser(interpolation=None)
-        parser.read(setting)
-        selected = {key:value for key,value in parser.items('System') if value}
-        self.assertEqual(selected, {name:'3588' for name in ('support_chip','hard_sign_pss','new_crypto','new_idb')})
-        self.assertFalse((source.parent / 'setting.ini').exists())
+        for chip in ('3568', '3588'):
+            with self.subTest(chip=chip):
+                work = self.root / chip
+                work.mkdir()
+                result = bootloader._private_signer({'rk_sign_tool':source,'boot_merger':source}, work, chip)
+                executable = result['rk_sign_tool']
+                self.assertEqual(executable.read_bytes(), source.read_bytes())
+                self.assertEqual((executable.parent/'boot_merger').read_bytes(), source.read_bytes())
+                self.assertNotEqual(executable, source)
+                self.assertEqual(executable.parent.stat().st_mode & 0o777, 0o700)
+                setting = executable.parent / 'setting.ini'
+                self.assertEqual(setting.stat().st_mode & 0o777, 0o600)
+                parser = bootloader.configparser.ConfigParser(interpolation=None)
+                parser.read(setting)
+                selected = {key:value for key,value in parser.items('System') if value}
+                self.assertEqual(selected, {name:chip for name in ('support_chip','hard_sign_pss','new_crypto','new_idb')})
+                self.assertFalse((source.parent / 'setting.ini').exists())
 
     def test_fdt_rejects_truncated_property(self):
         path = self.root / 'bad.dtb'
@@ -130,8 +132,12 @@ class BootloaderTests(unittest.TestCase):
     def test_compressed_firmware_has_binary_plaintext_digest(self):
         path = self.root / 'tee.bin'
         path.write_bytes(b'example firmware' * 200)
-        first = bootloader._compressed(path, 0).read_bytes()
-        second = bootloader._compressed(path, 0).read_bytes()
+        self.assertEqual(bootloader._fit_input(path, 'none', 0), path)
+        self.assertFalse(path.with_suffix('.bin.gz').exists())
+        with self.assertRaisesRegex(BuildError, 'compression'):
+            bootloader._fit_input(path, 'bzip2', 0)
+        first = bootloader._fit_input(path, 'gzip', 0).read_bytes()
+        second = bootloader._fit_input(path, 'gzip', 0).read_bytes()
         self.assertEqual(first, second)
         self.assertEqual(gzip.decompress(first), path.read_bytes())
         self.assertEqual((self.root / 'tee.bin.digest').read_bytes(), hashlib.sha256(path.read_bytes()).digest())
@@ -248,9 +254,14 @@ class BootloaderTests(unittest.TestCase):
                 'LOADER1=FlashData\nLOADER2=FlashBoot\nFlashData=bin/ddr.bin\nFlashBoot=@SPL_BINARY@\n'
                 '[OUTPUT]\nPATH=loader.bin\n')
         artifacts = [{'role':'ddr', 'path':'rkbin/bin/ddr.bin'}, {'role':'usbplug', 'path':'rkbin/bin/usb.bin'}]
-        self.assertEqual(bootloader._loader_configuration(text, artifacts), 'loader.bin')
+        for soc in ('rk3588', 'rk3568'):
+            with self.subTest(soc=soc):
+                self.assertEqual(bootloader._loader_configuration(text.replace('RK3588', soc.upper()), artifacts, soc),
+                                 'loader.bin')
+        with self.assertRaisesRegex(BuildError, 'Loader INI'):
+            bootloader._loader_configuration(text, artifacts, 'rk3568')
         with self.assertRaises(BuildError):
-            bootloader._loader_configuration(text.replace('FlashData=bin/ddr.bin', 'FlashData=/tmp/unselected-file'), artifacts)
+            bootloader._loader_configuration(text.replace('FlashData=bin/ddr.bin', 'FlashData=/tmp/unselected-file'), artifacts, 'rk3588')
 
 
 if __name__ == '__main__':

@@ -107,6 +107,32 @@ def _index_packages(filename):
                   tuple(int(part) for part in re.findall(r'\d+', package.apk_version))), reverse=True)
 
 
+def _package_info(archive, member):
+    require(member.isfile() and 0 < member.size <= 1024**2, 'Invalid APK package metadata')
+    fields = {}
+    for line in archive.extractfile(member).read().decode('utf-8').splitlines():
+        name, separator, value = line.partition(' = ')
+        if separator and name in ('pkgname', 'pkgver', 'arch'):
+            require(name not in fields, 'Duplicate APK package metadata')
+            fields[name] = value
+    return _package(fields.get('pkgname'), fields.get('pkgver'), fields.get('arch'))
+
+
+def _archive_package(filename):
+    """Read the identity from the signed APK v2 control archive."""
+    try:
+        with gzip.open(filename, 'rb') as data, tarfile.open(fileobj=data, mode='r|', ignore_zeros=True) as archive:
+            for member in archive:
+                name = str(PurePosixPath(member.name))
+                if name == '.PKGINFO':
+                    return _package_info(archive, member)
+                require(name.startswith('.SIGN.') and member.isfile() and member.size <= 16384,
+                        'Expected an APK signature and package metadata before image inputs')
+    except (OSError, EOFError, tarfile.TarError, UnicodeError) as error:
+        raise BuildError('Cannot read image APK metadata') from error
+    raise BuildError('Missing image APK metadata')
+
+
 def _extract(apk, destination, package):
     """Extract only ordinary export files; never execute package scripts."""
     prefix = PurePosixPath('usr/share/naos/image-inputs') / package.profile / package.machine
@@ -125,14 +151,8 @@ def _extract(apk, destination, package):
                     require(member.isfile() and member.size <= 16384, 'Invalid APK signature member')
                     continue
                 if str(name) == '.PKGINFO':
-                    require(metadata is None and member.isfile() and member.size <= 1024**2,
-                            'Invalid APK package metadata')
-                    metadata = {}
-                    for line in archive.extractfile(member).read().decode('utf-8').splitlines():
-                        field, separator, value = line.partition(' = ')
-                        if separator and field in ('pkgname', 'pkgver', 'arch'):
-                            require(field not in metadata, 'Duplicate APK package metadata')
-                            metadata[field] = value
+                    require(metadata is None, 'Duplicate APK package metadata')
+                    metadata = _package_info(archive, member)
                     continue
                 if name == prefix or name in prefix.parents:
                     require(member.isdir(), 'APK export parents must be directories')
@@ -156,9 +176,8 @@ def _extract(apk, destination, package):
                 target.chmod(0o644)
     except (OSError, EOFError, tarfile.TarError, UnicodeError) as error:
         raise BuildError('Cannot extract image-input APK') from error
-    require(metadata and metadata.get('pkgname') == package.name
-            and metadata.get('pkgver') == package.apk_version
-            and metadata.get('arch') in (package.architecture, 'noarch'),
+    require(metadata and metadata.name == package.name and metadata.apk_version == package.apk_version
+            and metadata.architecture in (package.architecture, 'noarch'),
             'Downloaded APK identity differs from the selected image')
     _verified_export(destination, package)
     return destination
@@ -225,8 +244,8 @@ class Repository:
             return ''
         return run([self.apk, *arguments], env=env)
 
-    def _key(self):
-        target = self.keys / PUBLIC_KEY_NAME
+    def _key(self, directory=None):
+        target = (self.keys if directory is None else directory) / PUBLIC_KEY_NAME
         if self.public_key is not None:
             require(self.public_key.is_file() and not self.public_key.is_symlink(),
                     'APK public key must be an ordinary file')
@@ -260,6 +279,45 @@ class Repository:
                 return [package for package in _index_packages(signed)
                         if package.architecture in (self.architecture, 'noarch')]
 
+    def _verified_inputs(self, archive, package, temporary, keys):
+        require(archive.is_file() and not archive.is_symlink()
+                and 0 < archive.stat().st_size <= MAX_APK_BYTES, 'Missing or invalid image APK')
+        LOG.info('Verifying image signature')
+        self._apk('--keys-dir', keys, 'verify', archive)
+        actual = _archive_package(archive)
+        require(actual.architecture in (self.architecture, 'noarch'), 'Selected package has another architecture')
+        if package is not None:
+            require(actual.name == package.name and actual.apk_version == package.apk_version
+                    and actual.architecture in (package.architecture, 'noarch'),
+                    'Signed APK identity differs from the selected image')
+        target = self.root / 'inputs' / sha256(archive)
+        require(not target.parent.is_symlink(), 'Invalid cached export parent')
+        target.parent.mkdir(exist_ok=True)
+        require(not target.is_symlink(), 'Invalid cached export directory')
+        if target.exists():
+            LOG.info('Checking cached image files')
+            _verified_export(target, actual)
+        else:
+            extracted = temporary / 'export'
+            extracted.mkdir()
+            LOG.info('Unpacking and checking image files')
+            _extract(archive, extracted, actual)
+            extracted.rename(target)
+        return target, actual
+
+    def acquire_local(self, filename):
+        filename = Path(filename)
+        require(self.public_key is not None, 'Select the local image APK signing public key with --apk-key')
+        require(filename.is_file() and 0 < filename.stat().st_size <= MAX_APK_BYTES, 'Missing or invalid image APK')
+        with self._lock(), tempfile.TemporaryDirectory(dir=self.root, prefix='.local-') as temporary:
+            directory = Path(temporary)
+            keys = directory / 'keys'
+            keys.mkdir()
+            self._key(keys)
+            archive = directory / 'image.apk'
+            shutil.copyfile(filename, archive)
+            return self._verified_inputs(archive, None, directory, keys)
+
     def acquire(self, package):
         require(isinstance(package, Package) and package == _package(package.name, package.apk_version,
                                                                   package.architecture), 'Invalid selected image package')
@@ -272,22 +330,5 @@ class Repository:
                           '--repository', self.url, '--arch', self.architecture, '--no-cache',
                           'fetch', '--recursive', '--output', directory,
                           package.name + '=' + package.apk_version)
-                downloaded = directory / package.filename
-                require(downloaded.is_file() and not downloaded.is_symlink()
-                        and 0 < downloaded.stat().st_size <= MAX_APK_BYTES, 'apk did not download the selected image')
-                LOG.info('Verifying image signature')
-                self._apk('--keys-dir', self.keys, 'verify', downloaded)
-                target = self.root / 'inputs' / sha256(downloaded)
-                require(not target.parent.is_symlink(), 'Invalid cached export parent')
-                target.parent.mkdir(exist_ok=True)
-                require(not target.is_symlink(), 'Invalid cached export directory')
-                if target.exists():
-                    LOG.info('Checking cached image files')
-                    _verified_export(target, package)
-                    return target
-                extracted = directory / 'export'
-                extracted.mkdir()
-                LOG.info('Unpacking and checking image files')
-                _extract(downloaded, extracted, package)
-                extracted.rename(target)
+                target, _ = self._verified_inputs(directory / package.filename, package, directory, self.keys)
                 return target

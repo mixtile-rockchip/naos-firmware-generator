@@ -57,8 +57,9 @@ def _invoke(tools, name, arguments, cwd, env):
         raise BuildError('Boot firmware tool failed: ' + name) from None
 
 
-def _private_signer(tools, work):
+def _private_signer(tools, work, chip):
     """Keep the vendor signer's mutable settings private to this build."""
+    _require(chip in ('3568', '3588'), 'Unsupported Rockchip signing chip')
     directory = Path(work) / 'rk-signer'
     directory.mkdir(mode=0o700)
     executable = directory / 'rk_sign_tool'
@@ -73,8 +74,8 @@ def _private_signer(tools, work):
     # rk_sign_tool reads setting.ini beside its executable, then rewrites it
     # after cc/lk. Do not share state or import an SDK's selected key paths.
     values = {
-        'support_chip': '3588', 'hard_sign_big_hash': '', 'hard_sign_litte_hash': '',
-        'hard_sign_pss': '3588', 'new_crypto': '3588', 'new_idb': '3588',
+        'support_chip': chip, 'hard_sign_big_hash': '', 'hard_sign_litte_hash': '',
+        'hard_sign_pss': chip, 'new_crypto': chip, 'new_idb': chip,
         'sign_algo': '', 'sign_flag': '', 'sign_soft_version': '', 'sign_nonce': '',
         'sign_cert': '', 'select_chip': '', 'select_private_key': '',
         'select_public_key': '', 'exclude_boot_sign': '', 'sign_state': '',
@@ -280,6 +281,13 @@ def _compressed(source, epoch):
     return target
 
 
+def _fit_input(source, compression, epoch):
+    if compression == 'gzip':
+        return _compressed(source, epoch)
+    _require(compression == 'none', 'Unsupported boot firmware compression')
+    return source
+
+
 def _unsigned_its(text):
     """Remove only signature nodes from the SDK's simple generated ITS."""
     pattern = re.compile(r'\bsignature\s*\{[^{}]*\}\s*;', re.DOTALL)
@@ -320,10 +328,12 @@ def _os_its(paths, layout, signed):
     return text, expected
 
 
-def _stage_signing(signing, work):
+def _stage_signing(signing, work, *, os_only=False):
     directory = work / 'keys'
     directory.mkdir(mode=0o700)
     for name, suffix in (('key', 'key'), ('certificate', 'crt'), ('public_key', 'pubkey')):
+        if os_only and name == 'public_key':
+            continue
         _require(name in signing, 'Secure boot requires key, certificate and public_key paths')
         source = Path(signing[name]).resolve(strict=True)
         _require(source.is_file() and source.stat().st_size, 'Signing material must be an ordinary nonempty file')
@@ -339,15 +349,15 @@ def _pad(source, destination, size):
         target.truncate(size)
 
 
-def _loader_configuration(text, artifacts):
+def _loader_configuration(text, artifacts, soc):
     ini = configparser.ConfigParser(interpolation=None, strict=True)
     ini.optionxform = str
     try:
         ini.read_string(text)
         ddr = next(record['path'].removeprefix('rkbin/') for record in artifacts if record['role'] == 'ddr')
         usb = next(record['path'].removeprefix('rkbin/') for record in artifacts if record['role'] == 'usbplug')
-        _require(ini.get('CHIP_NAME', 'NAME') == 'RK3588'
-                 and ini.getint('CODE471_OPTION', 'NUM') == 1
+        _require(ini.get('CHIP_NAME', 'NAME') == soc.upper(), 'Loader INI targets a different SoC')
+        _require(ini.getint('CODE471_OPTION', 'NUM') == 1
                  and ini.getint('CODE472_OPTION', 'NUM') == 1
                  and ini.getint('LOADER_OPTION', 'NUM') == 2
                  and ini.get('CODE471_OPTION', 'Path1') == ddr
@@ -365,6 +375,8 @@ def _loader_configuration(text, artifacts):
                     _require((section, key) in {('CODE471_OPTION', 'Path1'), ('CODE472_OPTION', 'Path1'), ('OUTPUT', 'PATH')},
                              'Unsupported loader file reference')
         name = ini.get('OUTPUT', 'PATH')
+    except BuildError:
+        raise
     except (configparser.Error, ValueError, StopIteration):
         raise BuildError('Invalid loader INI template') from None
     _require(Path(name).name == name and name.endswith('.bin') and '\\' not in name,
@@ -374,12 +386,11 @@ def _loader_configuration(text, artifacts):
 
 def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
                      tools: dict, signing: dict | None, os_inputs: dict, epoch: int,
-                     burn_key_hash: bool = False) -> dict:
+                     burn_key_hash: bool = False, *, soc: str | None = None) -> dict:
     """Build OS FIT, U-Boot FIT, USB MiniLoader and raw IDBlock without flashing."""
     bundle_dir, work, output = Path(bundle_dir), Path(work), Path(output)
     source = bundle_dir / 'bootloader'
-    _require(metadata.get('schema_version') == 1 and metadata.get('machine') == 'mixtile-core3588e-v2',
-             'Unsupported bootloader export format or machine')
+    _require(metadata.get('schema_version') == 1, 'Unsupported bootloader export format')
     _require(metadata.get('stage') == 'compiled-before-key-injection', 'Bootloader export is not a clean signing input')
     _require(type(epoch) is int and 0 <= epoch <= 0xffffffff, 'Invalid boot firmware epoch')
     signed = signing is not None
@@ -411,8 +422,13 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
         _require(record['role'] not in by_role, 'Duplicate bootloader input role')
         by_role[record['role']] = path
     for role in ('uboot_nodtb', 'spl_nodtb', 'uboot_control_dtb', 'spl_control_dtb',
-                 'ddr', 'usbplug', 'bl31', 'bl32', 'loader_config', 'uboot_fit_template'):
+                 'ddr', 'usbplug', 'bl31', 'bl32', 'loader_config', 'uboot_fit_template', 'build_config'):
         _require(role in by_role, 'Missing bootloader role: ' + role)
+    # Older image-input APKs identify the SoC only in their compiled U-Boot configuration.
+    chips = re.findall(r'^CONFIG_SYS_SOC="([^"]+)"$', by_role['build_config'].read_text(), re.MULTILINE)
+    _require(len(chips) == 1 and chips[0] in ('rk3568', 'rk3588'), 'Unsupported compiled U-Boot SoC')
+    _require(soc is None or soc == chips[0], 'Export SoC differs from compiled U-Boot')
+    soc = chips[0]
     for role in ('uboot_control_dtb', 'spl_control_dtb'):
         _clean_dtb(by_role[role])
     (bwork / 'spl').mkdir()
@@ -428,6 +444,7 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
     segments = elf_load_segments(by_role['bl31'])
     expected_segments = packing['bl31_segments']
     _require(set(segments) == {record['address'] for record in expected_segments}, 'BL31 segment selection differs from the export')
+    atf_inputs = set()
     for record in expected_segments:
         data = segments[record['address']]
         name = record['prepared_path']
@@ -435,14 +452,10 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
                  and hashlib.sha256(data).hexdigest() == record['sha256'], 'BL31 load segment differs from its build evidence')
         path = bwork / name
         path.write_bytes(data)
-        if record['compression'] == 'gzip':
-            _compressed(path, epoch)
-        else:
-            _require(record['compression'] == 'none', 'Unsupported BL31 compression')
+        atf_inputs.add(_fit_input(path, record['compression'], epoch))
     shutil.copyfile(by_role['bl32'], bwork / 'tee.bin')
-    _require(packing['uboot_compression'] == packing['bl32_compression'] == 'gzip', 'Unsupported boot firmware compression')
-    _compressed(bwork / 'u-boot-nodtb.bin', epoch)
-    _compressed(bwork / 'tee.bin', epoch)
+    uboot_input = _fit_input(bwork / 'u-boot-nodtb.bin', packing['uboot_compression'], epoch)
+    tee_input = _fit_input(bwork / 'tee.bin', packing['bl32_compression'], epoch)
 
     os_dir = bwork / 'os'
     os_dir.mkdir()
@@ -455,22 +468,29 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
         target = os_dir / name
         shutil.copyfile(original, target)
         paths[role] = target
-    its, expected_os = _os_its(paths, os_inputs['layout'], signed)
+    os_signing = signing or os_inputs.get('signing')
+    its, expected_os = _os_its(paths, os_inputs['layout'], bool(os_signing))
     (bwork / 'boot.its').write_text(its)
-    keys = _stage_signing(signing, bwork) if signed else None
+    keys = _stage_signing(os_signing, bwork, os_only=not signed) if os_signing else None
     arguments = ['-f', 'boot.its']
+    os_control = 'u-boot.dtb'
     if signed:
         arguments += ['-k', 'keys', '-K', 'u-boot.dtb', '-r', '-E', '-p', '0x3000']
+    elif os_signing:
+        # Verify a development system OTA against its signer without changing the bootloader.
+        os_control = 'os-verifier.dtb'
+        shutil.copyfile(bwork / 'u-boot.dtb', bwork / os_control)
+        arguments += ['-k', 'keys', '-K', os_control, '-r']
     arguments.append('boot.img')
     _invoke(tools, 'mkimage', arguments, bwork, env)
     os_nodes, os_payloads = _fit_hashes(bwork / 'boot.img', expected_os)
     identity = None
     os_signature, uboot_signature = None, None
-    if signed:
-        identity = _key_identity(bwork / 'u-boot.dtb')
+    if os_signing:
+        identity = _key_identity(bwork / os_control)
         _assert_signature_coverage(os_nodes, expected_os)
         os_signature = _assert_pss_signature(os_nodes, identity)
-        _invoke(tools, 'fit_check_sign', ['-f', 'boot.img', '-k', 'u-boot.dtb', '-c', 'conf'], bwork, env)
+        _invoke(tools, 'fit_check_sign', ['-f', 'boot.img', '-k', os_control, '-c', 'conf'], bwork, env)
 
     uboot_its = by_role['uboot_fit_template'].read_text()
     if not signed:
@@ -489,7 +509,11 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
     # Match each image node to its relative /incbin/ source before signing.
     for match in re.finditer(r'([A-Za-z0-9_-]+)\s*\{\s*description\s*=.*?data\s*=\s*/incbin/\("([^"]+)"\)', uboot_its, re.DOTALL):
         expected_uboot[match.group(1)] = _inside(bwork, match.group(2))
-    _require({'uboot', 'atf-1', 'atf-2', 'atf-3', 'optee', 'fdt'} == set(expected_uboot),
+    atf_nodes = {f'atf-{index}' for index in range(1, len(segments) + 1)}
+    _require(set(expected_uboot) == {'uboot', 'optee', 'fdt'} | atf_nodes
+             and {expected_uboot[node] for node in atf_nodes} == atf_inputs
+             and expected_uboot['uboot'] == uboot_input and expected_uboot['optee'] == tee_input
+             and expected_uboot['fdt'] == bwork / 'u-boot.dtb',
              'Unsupported U-Boot FIT image selection')
     uboot_nodes, uboot_payloads = _fit_hashes(bwork / 'uboot.itb', expected_uboot)
     if signed:
@@ -500,7 +524,7 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
         if burn_key_hash:
             _invoke(tools, 'fdtput', ['-t', 'x', 'spl/u-boot-spl.dtb', KEY_NODE, 'burn-key-hash', '1'], bwork, env)
         if capabilities.get('spl_fit_hardware_crypto'):
-            # RK3588 uses hardware RSA v2: keep np, clear unused c/r-squared.
+            # RK3588 uses the hardware RSA v2 verifier. Software RSA needs r-squared.
             _invoke(tools, 'fdtput', ['-t', 'x', 'spl/u-boot-spl.dtb', KEY_NODE, 'rsa,r-squared', '0'], bwork, env)
             _invoke(tools, 'fdtput', ['-t', 'x', 'spl/u-boot-spl.dtb', KEY_NODE, 'rsa,c', '0'], bwork, env)
             _invoke(tools, 'fdtput', ['-r', 'spl/u-boot-spl.dtb', KEY_NODE + '/hash@c'], bwork, env)
@@ -516,7 +540,7 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
     shutil.copyfile(spl, rkbin / 'tmp/u-boot-spl.bin')
     loader_text = by_role['loader_config'].read_text()
     _require(loader_text.count('@SPL_BINARY@') == 1, 'Loader template must have one SPL placeholder')
-    loader_name = _loader_configuration(loader_text, artifacts)
+    loader_name = _loader_configuration(loader_text, artifacts, soc)
     loader_text = loader_text.replace('@SPL_BINARY@', 'tmp/u-boot-spl.bin')
     loader_ini = rkbin / 'MINIALL.ini'
     loader_ini.write_text(loader_text)
@@ -525,10 +549,11 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
     _require(loader.is_file() and loader.stat().st_size, 'Rockchip boot_merger did not create a USB loader')
     shutil.copyfile(loader, bwork / 'MiniLoaderAll.bin')
     ddr_record = next(record for record in artifacts if record['role'] == 'ddr')
-    _invoke(tools, 'mkimage', ['-n', 'rk3588', '-T', 'rksd', '-d', ddr_record['path'] + ':spl/u-boot-spl.bin', 'idblock.bin'], bwork, env)
+    _invoke(tools, 'mkimage', ['-n', soc, '-T', 'rksd', '-d', ddr_record['path'] + ':spl/u-boot-spl.bin', 'idblock.bin'], bwork, env)
     if signed:
-        signer_tools = _private_signer(tools, bwork)
-        for arguments in (['cc', '--chip', '3588'],
+        chip = soc.removeprefix('rk')
+        signer_tools = _private_signer(tools, bwork, chip)
+        for arguments in (['cc', '--chip', chip],
                           ['lk', '--key', 'keys/dev.key', '--pubkey', 'keys/dev.pubkey'],
                           ['sl', '--loader', 'MiniLoaderAll.bin'], ['vl', '--loader', 'MiniLoaderAll.bin'],
                           ['sb', '--idb', 'idblock.bin'], ['vb', '--idb', 'idblock.bin']):
@@ -547,13 +572,13 @@ def build_bootloader(bundle_dir: Path, work: Path, output: Path, metadata: dict,
         target = output / name
         shutil.copyfile(bwork / name, target)
         files[name] = _record(target)
-    os_verification = {'schema_version': 1, 'signed': signed, 'payloads': os_payloads,
+    os_verification = {'schema_version': 1, 'signed': bool(os_signing), 'payloads': os_payloads,
                        'fit_sha256': files['boot.img']['sha256'], 'hardware_tested': False}
     if identity:
         os_verification['public_key'] = {'bits': identity[0], 'exponent': identity[1],
                                          'rsa_modulus_sha256': hashlib.sha256(identity[2]).hexdigest()}
         os_verification['signature'] = os_signature
-    loader_verification = {'schema_version': 1, 'signed': signed, 'machine': metadata['machine'],
+    loader_verification = {'schema_version': 1, 'signed': signed, 'machine': metadata['machine'], 'soc': soc,
         'profile': metadata['profile'], 'source_revisions': metadata['source_revisions'],
         'otp_burn_key_hash': burn_key_hash, 'host_programmed_otp': False,
         'uboot_payloads': uboot_payloads, 'artifacts': files.copy(), 'hardware_tested': False}

@@ -79,15 +79,15 @@ def settings(bundle,config,base,overrides=None):
     options['overlays'] = [path(v,base) for v in config.get('overlays',[])]
     options['apks_dir'] = path(config['apks_dir'],base) if config.get('apks_dir') else None
     options['dtb'] = path(get('dtb'),base) if get('dtb') else None
-    options['board_name'] = label(options['dtb'].stem,'board name') if options['dtb'] else None
-    require(options['board_name'] not in {'boot','uboot','misc','system','uboot-slot','idblock-slot'},
-            'Device-tree name conflicts with a firmware payload filename')
+    options['board_name'] = _board_name(options['dtb']) if options['dtb'] else None
     options['remove'] = config.get('remove',[])
     options['additional_sbom'] = [path(v,base) for v in config.get('additional_sbom',[])]
     options['toolset'] = path(get('tools_dir'),base) if get('tools_dir') else None
     options['tool_overrides'] = {k:path(v,base) for k,v in config.get('tools',{}).items()}
     keys = config.get('keys',{})
-    require(isinstance(keys,dict) and not(set(keys)-{'secure_boot','system','ota'}),'Unknown key configuration')
+    require(isinstance(keys,dict) and not(set(keys)-{'secure_boot','system','ota','os_fit'}),'Unknown key configuration')
+    require(not (options['secure_boot'] and 'os_fit' in keys), 'Secure boot already signs the OS FIT with its chain key')
+    options['os_fit_signing'] = _signing(keys['os_fit'],base,'OS FIT') if 'os_fit' in keys else None
     options['signing'] = _signing(keys.get('secure_boot'),base,'Secure boot') if options['secure_boot'] else None
     options['ota_signing'] = _signing(keys.get('ota'),base,'OTA') if options['ota'] else None
     options['system_key_file'] = _file(keys.get('system'),base,'System encryption key',True) if options['system_encryption'] else None
@@ -98,10 +98,20 @@ def settings(bundle,config,base,overrides=None):
     return options
 
 
+def _board_name(dtb):
+    name = label(Path(dtb).stem, 'board name')
+    require(name not in {'boot','uboot','misc','system','uboot-slot','idblock-slot'},
+            'Device-tree name conflicts with a firmware payload filename')
+    return name
+
+
 def _validate_efuse_mode(bundle,options):
     burn, separate = options.get('burn_key_hash',False), options.get('efuse_loader',False)
     require(type(burn) is bool and type(separate) is bool, 'OTP programming options must be true or false')
     require(not (burn and separate), 'Choose either a separate eFuse loader or an OTP-programming image')
+    if burn or separate:
+        require(bundle.manifest.get('soc') != 'rk3568' and bundle.machine != 'mixtile-edge2',
+                'RK3568 firmware does not support OTP programming')
     require(not (burn or separate) or (bundle.profile == 'production' and options['secure_boot']
             and bundle.bootloader.get('capabilities',{}).get('otp_key_hash_programming')),
             'OTP programming requires a signed production SPL with OTP support')
@@ -132,6 +142,8 @@ def prepare_tools(options):
         required.add('apk')
     if options['secure_boot']:
         required |= {'fit_check_sign','rk_sign_tool','fdtput','openssl'}
+    if options.get('os_fit_signing'):
+        required |= {'fit_check_sign','openssl'}
     if options['ota']:
         required |= {'rauc','mksquashfs','unsquashfs','openssl'}
     if options['ota_certificate']:
@@ -148,7 +160,7 @@ def prepare_tools(options):
         from .apk_runtime import resolve_runtime,preflight
         tools['apk_runtime'] = resolve_runtime(toolset,overrides=options['tool_overrides'])
         preflight(tools['apk_runtime'])
-    for signing in (options['signing'],options['ota_signing']):
+    for signing in (options['signing'],options['ota_signing'],options.get('os_fit_signing')):
         if signing:
             _matching_certificate(signing,tools['openssl'])
     return tools
@@ -184,8 +196,6 @@ def build(bundle,options,tools,destination,force=False):
     metadata = {k:options[k] for k in ('machine','profile','version','build_id','compatible','epoch','generator_version',
                                      'secure_boot','system_encryption','data_encryption')}
     metadata['layout_compatible'] = metadata['compatible']
-    if options.get('board_name'):
-        metadata['board'] = options['board_name']
     with ExitStack() as stack:
         stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.naos-images-',dir=destination.parent)))
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.naos-work-',dir=destination.parent)))
@@ -193,10 +203,6 @@ def build(bundle,options,tools,destination,force=False):
         if ota_only:
             payload_dir.mkdir()
         selected_dtb,selected_resource,device_tree = None,None,None
-        if options.get('dtb'):
-            from .boards import prepare
-            LOG.info('Replacing kernel and resource device trees for %s',options['board_name'])
-            selected_dtb,selected_resource,device_tree = prepare(bundle.root,bundle.machine,options['dtb'],work)
         key_hex = _system_key(options['system_key_file'])
         signing = options['signing']
         if signing and 'public_key' not in signing:
@@ -210,6 +216,14 @@ def build(bundle,options,tools,destination,force=False):
         if local_packages:
             installed_rootfs, local_records, local_sboms = install(bundle.file('rootfs.tar.gz'), local_packages, work,
                 apk=tools['apk'], runtime=tools['apk_runtime'], epoch=options['epoch'])
+        from .boards import from_installed_apks, prepare
+        board_dtb = options.get('dtb')
+        if board_dtb is None and local_records:
+            board_dtb = from_installed_apks(installed_rootfs, local_records, work)
+        if board_dtb:
+            metadata['board'] = _board_name(board_dtb)
+            LOG.info('Replacing kernel and resource device trees for %s',metadata['board'])
+            selected_dtb,selected_resource,device_tree = prepare(bundle.root,bundle.machine,board_dtb,work)
         # Runtime identity follows the selected board; the input BSP identity
         # still governs bootloader files, update compatibility and SBOM evidence.
         rootfs_metadata = dict(metadata,machine=metadata.get('board',metadata['machine']))
@@ -233,15 +247,17 @@ def build(bundle,options,tools,destination,force=False):
         LOG.info('Creating OS FIT and boot firmware')
         os_inputs = {'kernel':bundle.file('Image'),'dtb':selected_dtb or bundle.file(bundle.machine+'.dtb'),'ramdisk':ramdisk,
                      'resource':selected_resource or bundle.file('resource.img'),'layout':options['layout']}
+        if options.get('os_fit_signing'):
+            os_inputs['signing'] = options['os_fit_signing']
         firmware = build_bootloader(bundle.root,work,payload_dir,bundle.bootloader,tools,signing,
-                                    os_inputs,options['epoch'],options['burn_key_hash'])
+                                    os_inputs,options['epoch'],options['burn_key_hash'],soc=bundle.manifest.get('soc'))
         layout = options['layout']
         factory = None
         if not ota_only:
             LOG.info('Assembling GPT factory image')
             make_misc(layout,bundle.file('naos-uboot-env.bin'),stage/'misc.img',make_import_record(key_hex) if key_hex else None)
             suffix = '-efuse' if options['burn_key_hash'] else ''
-            factory_name = options['board_name'] if options.get('board_name') else f"naos-{bundle.machine}-{bundle.profile}-{metadata['version']}"
+            factory_name = metadata.get('board', f"naos-{bundle.machine}-{bundle.profile}-{metadata['version']}")
             factory = stage/f"{factory_name}{suffix}.img"
             payloads = {p.name:p for p in stage.iterdir() if p.is_file()}
             assemble_factory(layout,payloads,factory)
@@ -265,7 +281,7 @@ def build(bundle,options,tools,destination,force=False):
             efuse_work = work/'efuse'
             efuse_output = efuse_work/'payloads'
             special = build_bootloader(bundle.root,efuse_work,efuse_output,bundle.bootloader,tools,signing,
-                                       os_inputs,options['epoch'],True)
+                                       os_inputs,options['epoch'],True,soc=bundle.manifest.get('soc'))
             publish_efuse_artifacts(efuse_output,stage,special['bootloader'],separate=True)
         elif options['burn_key_hash']:
             publish_efuse_artifacts(payload_dir,stage,firmware['bootloader'],separate=False)
@@ -297,7 +313,7 @@ def build(bundle,options,tools,destination,force=False):
             ota=bool(ota_info),ota_only=ota_only,sbom=sbom_summary,
             files={p.name:record(p) for p in sorted(stage.iterdir()) if p.is_file()})
         if device_tree is not None:
-            manifest.update(board=options['board_name'],device_tree=device_tree)
+            manifest.update(board=metadata['board'],device_tree=device_tree)
         write_json(stage/'manifest.json',manifest)
         backup = destination.with_name('.'+destination.name+'-old-'+uuid.uuid4().hex)
         if destination.exists():

@@ -87,6 +87,8 @@ OTA 升级包默认不生成，需要在菜单中选择包含升级包的选项�
 
 正式发布前，将开发用密钥换成自己的密钥。给已有设备生成升级包时，应使用与设备匹配的 OTA、安全启动和系统加密密钥；已烧写公钥哈希的设备必须继续使用匹配的安全启动密钥。
 
+已有设备要求验证启动镜像时，可在生成器 YAML 中用 `keys.os_fit.key` 和 `keys.os_fit.certificate` 指定匹配的签名私钥和证书，为开发版系统升级包中的 FIT 签名。
+
 ### 添加或替换系统配置
 
 在 `files/` 下，按照设备中的路径创建目录和文件。例如：
@@ -100,6 +102,8 @@ files/
 ```
 
 生成时，`files/etc/motd` 会替换系统的 `/etc/motd` 欢迎信息；`files/etc/naos-core/device.ini` 会替换 `/etc/naos-core/device.ini`。同名文件覆盖，不存在的文件会添加。
+
+Core 配置中省略 `[platform] soc` 时，生成器会保留基础镜像的 SoC。
 
 `files/` 在应用 APK 安装完成后应用，因此也可以替换应用包中的配置。可执行脚本需提前设置执行权限。
 
@@ -186,13 +190,13 @@ board/
 
 ```text
 Device tree:
-  1. mixtile-core3588e-v2
+  1. Automatic (BSP APK or mixtile-core3588e-v2)
   2. vision1
 ```
 
-第一项使用镜像自带的设备树。选择 `vision1` 后，完整固件命名为 `vision1.img`，输出目录、升级包和 SBOM 文件名也使用 `vision1`。
+自动选择会使用本地 BSP APK 安装到 `/usr/share/naos-bsp/<包名>/<包名>.dtb` 的设备树。没有 BSP 提供设备树时使用基础镜像的设备树。手动从 `board/` 选择或通过 `--dtb` 指定的文件优先。选择 `vision1` 后，完整固件命名为 `vision1.img`，输出目录、升级包和 SBOM 文件名也使用 `vision1`。
 
-镜像内 `/usr/lib/naos/version.json` 的 `machine` 也会写为 `vision1`，Core 向更新平台上报的 `system_machine` 随之使用这个名字。使用默认设备树时保留基础板型名称。
+镜像内 `/usr/lib/naos/version.json` 的 `machine` 也会写为 `vision1`，Core 向更新平台上报的 `system_machine` 随之使用这个名字。自动选择 BSP 时，板型标识和生成文件的名称使用该 BSP 的包名。
 
 `board/` 没有 DTB 时，不显示这一步。自定义 DTB 应适用于同一核心板及所选版本的内核。
 
@@ -246,7 +250,7 @@ naos-core task <任务ID>
 
 ### OTP/eFuse 公钥哈希烧写选项
 
-量产版最后会询问是否开启 OTP/eFuse 公钥哈希烧写，默认选择 `n`。开发和测试时保持关闭。
+RK3588 量产版最后会询问是否开启 OTP/eFuse 公钥哈希烧写，默认选择 `n`。Edge 2 量产版使用签名启动，菜单跳过此项。
 
 选择 `y` 后，可以选择：
 
@@ -291,6 +295,18 @@ rc-service naos-core restart
 
 ```bash
 ./naos-image-generator.py build --image mixtile-core3588e-v2-alpine-dev --image-version 0.0.3
+```
+
+使用本地 Yocto 镜像输入 APK 生成 Edge 2（RK3568）开发固件时，指定 APK 和对应的签名公钥。
+
+```bash
+./naos-image-generator.py build ./mixtile-edge2-alpine-dev-0.0.0-r0.apk --apk-key ./naos-apk.rsa.pub --config key/development-ota/generator.yml
+```
+
+生成 Edge 2 量产固件时，准备好量产密钥，选择 `prod` APK。加上 `--ota` 可同时生成系统和 Bootloader 两种升级包。
+
+```bash
+./naos-image-generator.py build ./mixtile-edge2-alpine-prod-0.0.0-r0.apk --apk-key ./naos-apk.rsa.pub --ota
 ```
 
 生成量产版完整固件及两种升级包：

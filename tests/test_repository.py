@@ -150,6 +150,23 @@ class RepositoryTests(unittest.TestCase):
             self.repo.acquire(package)
         self.assertEqual(list(self.repo.root.glob('inputs/*')), [])
 
+    def test_local_apk_uses_signed_identity_and_pinned_key_without_network(self):
+        archive = self.root / 'renamed.apk'
+        archive.write_bytes(self.repo.payload)
+        with patch.object(repository, '_download', side_effect=AssertionError('unexpected network request')):
+            source, package = self.repo.acquire_local(archive)
+            self.assertEqual((package.name, package.apk_version), (NAME, VERSION))
+            self.assertTrue((source / 'export.json').is_file())
+            self.assertFalse((self.repo.keys / repository.PUBLIC_KEY_NAME).exists())
+            self.assertEqual(len(self.repo.calls), 1)
+            self.assertIn('verify', self.repo.calls[0])
+            self.repo.fail_verify = True
+            with self.assertRaisesRegex(BuildError, 'package signature'):
+                self.repo.acquire_local(archive)
+            self.repo.public_key = None
+            with self.assertRaisesRegex(BuildError, '--apk-key'):
+                self.repo.acquire_local(archive)
+
     def test_changed_export_bytes_or_wrong_identity_cannot_be_published_to_cache(self):
         package, = self.packages()
         files = export_files()

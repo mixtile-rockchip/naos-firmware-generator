@@ -132,7 +132,7 @@ def choose_device_tree(args, directory, default_name):
     from .boards import discover
     choices = discover(directory)
     if choices:
-        args.dtb = select('Device tree', [(default_name,None)] +
+        args.dtb = select('Device tree', [(f'Automatic (BSP APK or {default_name})',None)] +
                           [(candidate.stem,candidate) for candidate in choices])
 
 
@@ -163,7 +163,7 @@ def output_directory(args, default):
 def configure_efuse(args, package):
     """Keep irreversible provisioning opt-in, after the ordinary settings."""
     args.burn_key_hash = args.efuse_loader = False
-    if package.profile != 'production' or args.command != 'build':
+    if package.profile != 'production' or args.command != 'build' or package.machine == 'mixtile-edge2':
         return
     if not yes('Enable OTP/eFuse public-key Hash programming '
                '(irreversible; confirm you understand the risks; choose n for testing)?'):
@@ -237,7 +237,7 @@ def confirm(args, package, output=None):
     print('\nSummary:', file=sys.stderr)
     for label, value in (
         ('Board', args.dtb.stem if args.dtb is not None else package.machine),
-        ('Device tree', args.dtb.stem if args.dtb is not None else package.machine),
+        ('Device tree', args.dtb.stem if args.dtb is not None else f'Automatic (BSP APK or {package.machine})'),
         ('Image type', package.profile), ('Version', 'Alpine '+package.version),
         ('Generate', 'requirements check' if args.command == 'check' else
          'system and bootloader updates' if args.ota_only else 'full firmware image'),

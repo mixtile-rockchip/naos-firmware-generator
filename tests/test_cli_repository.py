@@ -123,7 +123,7 @@ class RepositoryCliTests(unittest.TestCase):
         with patch.object(cli,'Repository') as factory:
             status,_,error = self.main(['check',str(self.source),'--image',self.package().name])
         self.assertEqual(status,1)
-        self.assertIn('either an export directory or --image',error)
+        self.assertIn('either a local input or --image',error)
         factory.assert_not_called()
 
     def test_interactive_selection_uses_clean_versions_defaults_and_output(self):

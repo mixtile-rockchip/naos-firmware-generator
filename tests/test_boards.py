@@ -1,6 +1,8 @@
 import hashlib
+import io
 from pathlib import Path
 import struct
+import tarfile
 import tempfile
 import unittest
 
@@ -59,6 +61,27 @@ class BoardTests(unittest.TestCase):
         (self.board/'nested/ignored.dtb').write_bytes(self.original)
         first=self.board/'alpha.dtb';first.write_bytes(self.original)
         self.assertEqual(boards.discover(self.board),(first.resolve(),self.selected.resolve()))
+
+    def test_selects_only_a_dtb_owned_by_a_requested_bsp(self):
+        names = ['carrier-a', 'carrier-b']
+        database = '\n'.join(f'P:{name}\nV:1-r0\nF:usr/share/naos-bsp/{name}\nR:{name}.dtb\n'
+                             for name in names).encode()
+        archive = self.root / 'installed.tar.gz'
+        files = {'lib/apk/db/installed': database}
+        for name in names:
+            files[f'usr/share/naos-bsp/{name}/{name}.dtb'] = self.replacement
+        with tarfile.open(archive, 'w:gz') as target:
+            for path, data in files.items():
+                info = tarfile.TarInfo(path)
+                info.size = len(data)
+                target.addfile(info, io.BytesIO(data))
+        supplied = [dict(name=name, version='1-r0') for name in names]
+        self.assertIsNone(boards.from_installed_apks(archive, [dict(name='app', version='1-r0')], self.root))
+        with self.assertRaisesRegex(BuildError, 'Multiple BSP'):
+            boards.from_installed_apks(archive, supplied, self.root)
+        selected = boards.from_installed_apks(archive, supplied[:1], self.root)
+        self.assertEqual(selected.name, 'carrier-a.dtb')
+        self.assertEqual(selected.read_bytes(), self.replacement)
 
     def test_discover_rejects_nonordinary_and_unsafe_names(self):
         (self.board/'linked.dtb').symlink_to(self.selected)
@@ -130,6 +153,10 @@ class BoardTests(unittest.TestCase):
         with self.assertRaises(BuildError):boards.describe(self.selected)
         self.selected.write_bytes(fdt({'model':b'Other SoC\0','compatible':b'rockchip,rk3568\0'}))
         with self.assertRaisesRegex(BuildError,'RK3588'):
+            boards.prepare(self.bundle,'base-board',self.selected,self.root/'work')
+        (self.bundle/'base-board.dtb').write_bytes(self.selected.read_bytes())
+        self.selected.write_bytes(self.original)
+        with self.assertRaisesRegex(BuildError,'RK3568'):
             boards.prepare(self.bundle,'base-board',self.selected,self.root/'work')
         self.assertFalse((self.root/'work').exists())
 

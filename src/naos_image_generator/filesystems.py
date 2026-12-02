@@ -629,25 +629,25 @@ def _imported_container_manifests(inventory, records):
     return sorted(candidates)
 
 
-def _container_ini(text, manifest):
-    """Configure default business startup, retaining comments and other settings."""
+def _set_ini_values(text, section_name, values):
+    """Update selected keys while retaining comments and other settings."""
     newline = '\r\n' if '\r\n' in text else '\n'
     lines = text.splitlines(keepends=True)
-    values, found = {'enabled': 'true', 'manifest': manifest}, set()
+    found = set()
     active, end = False, None
     for index, line in enumerate(lines):
         section = re.fullmatch(r'[ \t]*\[([^]\r\n]+)\][ \t]*(?:[;#].*)?', line.rstrip('\r\n'))
         if section:
             if active:
                 end = index
-            active = section[1] == 'container'
+            active = section[1] == section_name
             if active:
                 end = len(lines)
             continue
         if active:
-            match = re.fullmatch(r'([ \t]*)(enabled|manifest)([ \t]*=[ \t]*)(.*?)([ \t]+[;#].*|[;#].*|[ \t]*)',
+            match = re.fullmatch(r'([ \t]*)([\w.-]+)([ \t]*=[ \t]*)(.*?)([ \t]+[;#].*|[;#].*|[ \t]*)',
                                  line.rstrip('\r\n'))
-            if match:
+            if match and match[2] in values:
                 ending = line[len(line.rstrip('\r\n')):]
                 lines[index] = match[1] + match[2] + match[3] + values[match[2]] + match[5] + ending
                 found.add(match[2])
@@ -658,7 +658,7 @@ def _container_ini(text, manifest):
             lines[-1] += newline
         if lines and lines[-1].strip():
             lines.append(newline)
-        lines.append('[container]' + newline)
+        lines.append('[' + section_name + ']' + newline)
         end = len(lines)
     if end and not lines[end - 1].endswith(('\n', '\r')):
         lines[end - 1] += newline
@@ -666,10 +666,7 @@ def _container_ini(text, manifest):
     return ''.join(lines)
 
 
-def _configure_imported_container(entries, archive, candidates):
-    if not candidates:
-        return
-    entry = entries.get(_CORE_CONFIG)
+def _read_core_ini(entry, archive):
     text = ''
     if entry is not None:
         _require(entry.info.isfile() and entry.info.size <= _CHUNK,
@@ -684,9 +681,40 @@ def _configure_imported_container(entries, archive, candidates):
     try:
         config.read_string(text)
     except configparser.Error as error:
-        raise FilesystemError('Cannot configure the preinstalled container: invalid Core device.ini') from error
+        raise FilesystemError('Invalid Core device.ini') from error
     # Core treats DEFAULT as an unknown section rather than inherited values.
     config.defaults().clear()
+    return text, config
+
+
+def _write_core_ini(entries, text):
+    entry = entries.get(_CORE_CONFIG)
+    data = text.encode('utf-8')
+    if entry is None:
+        _inline(entries, _CORE_CONFIG, data, mode=0o600)
+    else:
+        info = copy.copy(entry.info)
+        info.size = len(data)
+        info.pax_headers = {key: value for key, value in info.pax_headers.items() if key != 'size'}
+        _put(entries, _CORE_CONFIG, _TarEntry(info, data))
+
+
+def _inherit_platform_soc(entries, archive, base):
+    overlay = entries.get(_CORE_CONFIG)
+    if base is None or overlay is None or base is overlay or not overlay.info.isfile() or not base.info.isfile():
+        return
+    text, config = _read_core_ini(overlay, archive)
+    if not config.has_option('platform', 'soc'):
+        _, original = _read_core_ini(base, archive)
+        soc = original.get('platform', 'soc', fallback='')
+        if soc:
+            _write_core_ini(entries, _set_ini_values(text, 'platform', {'soc': soc}))
+
+
+def _configure_imported_container(entries, archive, candidates):
+    if not candidates:
+        return
+    text, config = _read_core_ini(entries.get(_CORE_CONFIG), archive)
     configured = config.get('container', 'manifest', fallback='/userdata/manifest.yml').strip()
     if len(configured) >= 2 and configured[0] in ('"', "'", '`') and configured[-1] == configured[0]:
         configured = configured[1:-1]
@@ -700,14 +728,9 @@ def _configure_imported_container(entries, archive, candidates):
     rootfs = str(PurePosixPath(name).parent / 'rootfs')
     _require(name in entries and entries[name].info.isfile() and rootfs in entries and entries[rootfs].info.isdir(),
              'The selected preinstalled container requires a regular manifest.yml and adjacent rootfs: ' + selected)
-    updated = _container_ini(text, selected).encode('utf-8')
-    if entry is None:
-        _inline(entries, _CORE_CONFIG, updated, mode=0o600)
-    elif updated != text.encode('utf-8'):
-        info = copy.copy(entry.info)
-        info.size = len(updated)
-        info.pax_headers = {key: value for key, value in info.pax_headers.items() if key != 'size'}
-        _put(entries, _CORE_CONFIG, _TarEntry(info, updated))
+    updated = _set_ini_values(text, 'container', {'enabled': 'true', 'manifest': selected})
+    if updated != text:
+        _write_core_ini(entries, updated)
 
 
 def prepare_rootfs(bundle, work, overlays=(), remove=(), ota_certificate=None, ssh_ca=None,
@@ -747,10 +770,12 @@ def prepare_rootfs(bundle, work, overlays=(), remove=(), ota_certificate=None, s
                 _require(name not in original, 'Duplicate source tar path')
                 original[name] = member
                 entries[name] = _TarEntry(copy.copy(member), member if member.isfile() else None, name)
+            base_core_config = entries.get(_CORE_CONFIG)
             for name in remove:
                 _remove_tree(entries, _path(name))
             for directory in overlays:
                 _add_overlay(entries, directory)
+            _inherit_platform_soc(entries, archive, base_core_config)
             _configure_imported_container(entries, archive, container_manifests)
             for name, certificate in (('etc/rauc/keyring.pem', ota_certificate),
                                       ('etc/ssh/ssh_ca_key.pub', ssh_ca)):

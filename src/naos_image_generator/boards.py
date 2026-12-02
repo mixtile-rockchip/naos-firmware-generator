@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path, PurePosixPath
 import struct
+import tarfile
 
 from .bootloader import read_fdt
 from .common import BuildError, require
@@ -12,6 +13,40 @@ from .inputs import label
 _BLOCK = 512
 _MAX_DTB = 8 * 1024 * 1024
 _MAX_RESOURCE = 256 * 1024 * 1024
+
+
+def from_installed_apks(archive_path, records, work):
+    """Select the DTB owned by a supplied BSP, using the installed APK database."""
+    from .filesystems import _apk_database
+
+    versions = {(record['name'], record['version']) for record in records}
+    with tarfile.open(archive_path, 'r:*') as archive:
+        database = archive.getmember('lib/apk/db/installed')
+        require(database.isreg() and database.size <= 32 * 1024 * 1024,
+                'Invalid installed APK database')
+        packages = _apk_database(archive.extractfile(database).read().decode())
+        candidates = []
+        for package in packages:
+            name = package['name']
+            if (name, package['version']) not in versions:
+                continue
+            path = f'usr/share/naos-bsp/{name}/{name}.dtb'
+            if any(entry['path'] == path for entry in package['files']):
+                candidates.append((label(name, 'BSP board name'), path))
+        if not candidates:
+            return None
+        require(len(candidates) == 1, 'Multiple BSP APK device trees; select one explicitly with --dtb')
+        name, path = candidates[0]
+        try:
+            member = archive.getmember(path)
+        except KeyError as error:
+            raise BuildError('Missing installed BSP device tree: ' + path) from error
+        require(member.isreg() and 40 <= member.size <= _MAX_DTB, 'Invalid installed BSP device tree: ' + path)
+        directory = Path(work) / 'bsp-dtb'
+        directory.mkdir()
+        destination = directory / (name + '.dtb')
+        destination.write_bytes(archive.extractfile(member).read())
+        return destination
 
 
 def discover(directory):
@@ -137,9 +172,12 @@ def prepare(bundle_root, machine, selected_dtb, work):
     require(len(content) == info['size'] and hashlib.sha256(content).hexdigest() == info['sha256'],
             'Board DTB changed during image generation')
     original_compatible = nodes.get('/',{}).get('compatible',b'').split(b'\0')
-    if b'rockchip,rk3588' in original_compatible:
-        require(b'rockchip,rk3588' in selected_nodes.get('/',{}).get('compatible',b'').split(b'\0'),
-                'Board DTB must remain compatible with the RK3588 core module')
+    selected_compatible = selected_nodes.get('/',{}).get('compatible',b'').split(b'\0')
+    for chip in ('rk3568', 'rk3588'):
+        compatible = ('rockchip,' + chip).encode()
+        if compatible in original_compatible:
+            require(compatible in selected_compatible,
+                    'Board DTB must remain compatible with the ' + chip.upper() + ' core module')
     directory = work/'board'
     require(not directory.resolve().is_relative_to(root.resolve()), 'Board work directory must be outside exported inputs')
     directory.mkdir(parents=True,exist_ok=True)

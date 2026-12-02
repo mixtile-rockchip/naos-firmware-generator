@@ -18,6 +18,17 @@ class EfuseSettingsTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
+    def test_rk3568_production_accepts_normal_build_and_rejects_both_provisioning_modes(self):
+        bundle = self.fixture.bundle(production=True)
+        bundle.manifest['soc'] = 'rk3568'
+        config = {'keys': self.fixture.keys()}
+        options = pipeline.settings(bundle, config, self.fixture.config_dir)
+        self.assertTrue(options['secure_boot'])
+        for flag in ('burn_key_hash', 'efuse_loader'):
+            self.assertFalse(options[flag])
+            with self.subTest(flag=flag), self.assertRaisesRegex(BuildError, 'RK3568'):
+                pipeline.settings(bundle, config, self.fixture.config_dir, {flag: True})
+
     def test_default_is_non_programming_and_each_mode_requires_production_support(self):
         fixture = self.fixture
         plain = pipeline.settings(fixture.bundle(), {}, fixture.config_dir)
@@ -60,7 +71,7 @@ class EfusePublicationTests(unittest.TestCase):
         bundle.profile = 'production'
         bundle.bootloader = {'capabilities':{'otp_key_hash_programming':True}}
 
-        def firmware(bundle_root,work,output,metadata,tools,signing,os_inputs,epoch,burn=False):
+        def firmware(bundle_root,work,output,metadata,tools,signing,os_inputs,epoch,burn=False,*,soc=None):
             work,output = Path(work),Path(output)
             output.mkdir(parents=True,exist_ok=True)
             captures.setdefault('builds',[]).append((burn,work,output))
